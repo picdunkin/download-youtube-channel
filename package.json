@@ -1,0 +1,19 @@
+{
+  "name": "transript-test",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "download:channel": "node download-channel.js",
+    "test": "node test-youtube-transcript.js",
+    "transcript:test": "node test-youtube-transcript.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@playzone/youtube-transcript": "^1.0.0",
+    "youtubei.js": "^17.0.1"
+  }
+}
