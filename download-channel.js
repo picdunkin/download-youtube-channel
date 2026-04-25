@@ -19,6 +19,7 @@ const WEEKDAYS = [
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  logStep('start', 'Parsed CLI arguments.');
 
   if (!options.channelUrl) {
     printUsage();
@@ -27,17 +28,22 @@ async function main() {
   }
 
   const { Innertube } = await import('youtubei.js');
+  logStep('youtube', 'Initialized youtubei.js client.');
   const youtube = await Innertube.create({ retrieve_player: false });
   const transcriptApi = new YouTubeTranscriptApi();
   const fetchTranscriptWithLimit = createLimiter(options.transcriptConcurrency);
 
+  logStep('channel', `Resolving channel URL: ${options.channelUrl}`);
   const channelId = await resolveChannelId(youtube, options.channelUrl);
+  logStep('channel', `Resolved channel ID: ${channelId}`);
   const channel = await youtube.getChannel(channelId);
   const channelName = sanitizePathSegment(channel.metadata.title || channelId);
   const outputDir = path.resolve(options.outputDir, channelName);
 
   await fs.mkdir(outputDir, { recursive: true });
+  logStep('fs', `Ensured output directory exists: ${outputDir}`);
 
+  logStep('channel', `Collecting ${options.format} videos for channel ${channel.metadata.title || channelId}`);
   const videoRefs = await collectVideoRefs(youtube, channel, options.format);
   const seenVideoIds = new Set();
   const uniqueVideoRefs = videoRefs.filter((video) => {
@@ -52,23 +58,34 @@ async function main() {
   console.log(`Channel: ${channel.metadata.title || channelId}`);
   console.log(`Found ${uniqueVideoRefs.length} ${options.format} video reference(s).`);
   console.log(`Writing to ${outputDir}`);
+  logStep('download', `Starting video processing with concurrency=${options.concurrency}, transcriptConcurrency=${options.transcriptConcurrency}`);
 
-  const results = await mapLimit(uniqueVideoRefs, options.concurrency, async (videoRef) => {
+  const results = await mapLimit(uniqueVideoRefs, options.concurrency, async (videoRef, index) => {
     try {
+      logStep('video', `[${index + 1}/${uniqueVideoRefs.length}] Fetching metadata for ${videoRef.id} (${videoRef.title})`);
       const video = await fetchVideoMetadata(youtube, videoRef);
+      logStep('video', `[${index + 1}/${uniqueVideoRefs.length}] Metadata ready for ${video.title}`);
 
       if (!isWithinDateRange(video.createdAt, options.dateFrom, options.dateTo)) {
+        logStep('skip', `[${index + 1}/${uniqueVideoRefs.length}] Skipped ${video.title}: outside date range`);
         return { status: 'skipped', title: video.title, reason: 'outside date range' };
       }
 
+      logStep('transcript', `[${index + 1}/${uniqueVideoRefs.length}] Queueing transcript fetch for ${video.title}`);
       video.transcript = await fetchTranscriptWithLimit(() => fetchTranscript(transcriptApi, video.id));
+      logStep(
+        'transcript',
+        `[${index + 1}/${uniqueVideoRefs.length}] Transcript ${video.transcript ? 'fetched' : 'empty'} for ${video.title}`
+      );
 
       const fileName = await nextAvailableFileName(outputDir, sanitizePathSegment(video.title), '.md');
       const filePath = path.join(outputDir, fileName);
 
       await fs.writeFile(filePath, renderMarkdown(video), 'utf8');
+      logStep('write', `[${index + 1}/${uniqueVideoRefs.length}] Wrote ${filePath}`);
       return { status: 'written', title: video.title, filePath };
     } catch (error) {
+      logStep('error', `[${index + 1}/${uniqueVideoRefs.length}] Failed ${videoRef.title || videoRef.id}: ${error.message}`);
       return {
         status: 'failed',
         title: videoRef.title || videoRef.id,
@@ -192,26 +209,33 @@ async function collectVideoRefs(youtube, channel, format) {
   const groups = [];
 
   if (format === 'long' || format === 'both') {
+    logStep('channel', 'Loading long-form videos tab.');
     groups.push(await channel.getVideos());
   }
 
   if (format === 'short' || format === 'both') {
+    logStep('channel', 'Loading shorts tab.');
     groups.push(await channel.getShorts());
   }
 
   const allVideos = [];
 
-  await Promise.all(groups.map(async (feed) => {
+  await Promise.all(groups.map(async (feed, groupIndex) => {
     let currentFeed = feed;
+    let pageIndex = 1;
 
     while (currentFeed) {
-      allVideos.push(...currentFeed.videos.map(toVideoRef).filter(Boolean));
+      const pageVideos = currentFeed.videos.map(toVideoRef).filter(Boolean);
+      allVideos.push(...pageVideos);
+      logStep('channel', `Collected ${pageVideos.length} videos from feed ${groupIndex + 1}, page ${pageIndex}`);
 
       if (!currentFeed.has_continuation) {
         break;
       }
 
+      logStep('channel', `Fetching continuation for feed ${groupIndex + 1}, page ${pageIndex + 1}`);
       currentFeed = await currentFeed.getContinuation();
+      pageIndex += 1;
     }
   }));
 
@@ -253,16 +277,19 @@ async function fetchVideoMetadata(youtube, videoRef) {
 async function fetchTranscript(transcriptApi, videoId) {
   for (let attempt = 0; attempt <= TRANSCRIPT_RETRY_LIMIT; attempt += 1) {
     try {
+      logStep('transcript', `Fetching transcript for ${videoId}, attempt ${attempt + 1}`);
       const transcript = await transcriptApi.fetch(videoId, ['en']);
       return transcript
         .toRawData()
         .map((snippet) => snippet.text)
         .join('\n');
     } catch (error) {
+      logStep('transcript', `Transcript request failed for ${videoId} on attempt ${attempt + 1}: ${error.message}`);
       if (!shouldRetryTranscriptRequest(error) || attempt === TRANSCRIPT_RETRY_LIMIT) {
         return '';
       }
 
+      logStep('transcript', `Retrying ${videoId} after ${getTranscriptRetryDelayMs(attempt)}ms`);
       await sleep(getTranscriptRetryDelayMs(attempt));
     }
   }
@@ -400,6 +427,11 @@ function sleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+function logStep(step, message) {
+  const timestamp = new Date().toISOString();
+  console.log(`[${timestamp}] [${step}] ${message}`);
 }
 
 async function nextAvailableFileName(outputDir, baseName, extension) {
